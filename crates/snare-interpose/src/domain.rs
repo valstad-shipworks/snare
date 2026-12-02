@@ -3332,11 +3332,18 @@ pub(crate) enum TimedWait<R> {
     TimedOut,
 }
 
-/// The longest real-time slice of one attempt in a [`timed_native_wait`] under a virtual clock: the
-/// bound on how late the wait notices that virtual time reached its deadline. A snare choice:
-/// short enough that a time skip is seen promptly, long enough that a waiting thread costs little
-/// CPU; no OS value is involved.
-const NATIVE_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
+/// The real-time slice of one attempt in a [`timed_native_wait`] under a virtual clock while that
+/// clock is moving: the bound on how late the wait notices that virtual time reached its deadline.
+/// Nothing interrupts the real wait when another thread's time skip carries the clock past the
+/// deadline, so every timed native wait that times out (a `futures-timer` delay, a parked thread's
+/// `park_timeout`) costs up to one slice of real time. A snare choice: an as-fast-as-possible
+/// sim reaches such a deadline every few milliseconds of its time, and each slice longer than the
+/// reactions around it holds the whole sim; shorter slices only cost the waiting threads CPU.
+const NATIVE_WAIT_SLICE: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// The longest a slice grows to while the virtual clock stands still (a paused or idle sim), so
+/// waiting threads cost little CPU when nothing is about to time out. A snare choice.
+const NATIVE_WAIT_SLICE_IDLE: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Runs a native wait with a timeout of `after`, measured in the domain's time.
 ///
@@ -3439,6 +3446,8 @@ fn timed_native_wait_inner<R>(
     }
     let mut was_woken = false;
     let mut first = true;
+    let mut seen = None;
+    let mut cap = NATIVE_WAIT_SLICE;
     let outcome = loop {
         // A wait that leaves its domain quiescent moves time on before its first real slice: a
         // slice runs to the end of a real timeout, which on Windows rounds up to the system timer's
@@ -3449,9 +3458,16 @@ fn timed_native_wait_inner<R>(
                 break TimedWait::TimedOut;
             }
         }
-        let slice = now(ClockKind::Monotonic)
+        let reading = now(ClockKind::Monotonic);
+        cap = if reading != seen {
+            seen = reading;
+            NATIVE_WAIT_SLICE
+        } else {
+            (cap * 2).min(NATIVE_WAIT_SLICE_IDLE)
+        };
+        let slice = reading
             .and_then(|t| real_span(deadline.saturating_sub(t)))
-            .map_or(NATIVE_WAIT_SLICE, |span| span.min(NATIVE_WAIT_SLICE));
+            .map_or(cap, |span| span.min(cap));
         if let Some(r) = attempt(slice) {
             was_woken = woken(&r);
             break TimedWait::Woken(r);
@@ -5340,16 +5356,13 @@ pub(crate) fn det_released_shared(addr: usize) {
 #[cfg(any(unix, windows))]
 pub(crate) fn det_held_inside(addr: usize) -> bool {
     with_det(|sched| {
-        if sched.held_inside(addr) {
-            return true;
-        }
         #[cfg(target_os = "macos")]
         if let Some(domain) = here()
             && domain.accounting.native_mutex_lineage(addr).is_some()
         {
             return true;
         }
-        false
+        sched.held_inside(addr)
     })
     .unwrap_or(false)
 }

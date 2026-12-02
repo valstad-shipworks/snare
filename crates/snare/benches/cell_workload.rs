@@ -634,10 +634,10 @@ mod cell {
                 }
             }
             entered += 1;
-            for arm in 0..ARMS {
+            for (arm, inbox) in device.inbox.iter().enumerate().take(ARMS) {
                 let phase = if arm == 0 { Duration::ZERO } else { 4 * MS };
                 if on(t, STMO_PERIOD, phase) {
-                    let drained: Vec<_> = device.inbox[arm].lock().unwrap().drain(..).collect();
+                    let drained: Vec<_> = inbox.lock().unwrap().drain(..).collect();
                     if let Some(&from) = drained.last() {
                         courier.post(Job::Status(arm, from));
                     }

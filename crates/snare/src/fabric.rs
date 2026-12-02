@@ -126,6 +126,28 @@ impl Arrival for Datagram {
     }
 }
 
+/// A mutex that polls a contended lock briefly before it blocks. A datagram queue is locked by its
+/// sender for every packet pushed and by its reader for every packet taken, each for well under a
+/// microsecond; when a burst has both at it at once, blocking costs a kernel wait and, on unlock,
+/// a kernel wake (on macOS a contended pthread mutex always takes both).
+#[derive(Default)]
+struct SpinFirst<T>(Mutex<T>);
+
+impl<T> SpinFirst<T> {
+    const SPINS: u32 = 1000;
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, T>> {
+        for _ in 0..Self::SPINS {
+            match self.0.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Err(e),
+                Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+            }
+        }
+        self.0.lock()
+    }
+}
+
 /// A datagram socket's receive queue. Shared (behind an `Arc`) between the owning [`Sock::Dgram`]
 /// and the per-`Sim` address registry, so a `sendto` on one socket can enqueue onto a peer's queue
 /// by looking up its bound address. Blocking receives park on the sim's
@@ -134,7 +156,7 @@ impl Arrival for Datagram {
 #[derive(Default)]
 pub(crate) struct DgramQueue {
     /// The datagrams, in flight or arrived, with the receive-buffer limits applied as they land.
-    packets: Mutex<RxQueue<Datagram>>,
+    packets: SpinFirst<RxQueue<Datagram>>,
     /// The code under test's socket this queue belongs to; `None` for a tester endpoint.
     rec: Option<Arc<SockRec>>,
     next_port: AtomicU64,
@@ -146,7 +168,7 @@ impl DgramQueue {
     /// The probe is weak: the record never keeps a closed socket's queue alive.
     fn for_socket(rec: &Arc<SockRec>) -> Arc<Self> {
         let queue = Arc::new(DgramQueue {
-            packets: Mutex::default(),
+            packets: SpinFirst::default(),
             rec: Some(rec.clone()),
             next_port: AtomicU64::new(0),
         });
