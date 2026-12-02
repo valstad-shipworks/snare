@@ -15,6 +15,8 @@ pub struct HelperThread {
     thread: Option<thread::JoinHandle<()>>,
     timer: TimerHandle,
     done: Arc<AtomicBool>,
+    /// How to wake the thread when it parks in its sim (see [`run`]).
+    sim_wake: Arc<SimWake>,
 }
 
 impl HelperThread {
@@ -23,14 +25,17 @@ impl HelperThread {
         let timer_handle = timer.handle();
         let done = Arc::new(AtomicBool::new(false));
         let done2 = done.clone();
+        let sim_wake = Arc::new(SimWake::default());
+        let sim_wake2 = Arc::clone(&sim_wake);
         let thread = thread::Builder::new()
             .name("futures-timer".to_owned())
-            .spawn(move || run(timer, done2))?;
+            .spawn(move || run(timer, done2, sim_wake2))?;
 
         Ok(HelperThread {
             thread: Some(thread),
             done,
             timer: timer_handle,
+            sim_wake,
         })
     }
 
@@ -51,11 +56,54 @@ impl Drop for HelperThread {
         };
         self.done.store(true, Ordering::SeqCst);
         thread.thread().unpark();
+        self.sim_wake.unpark();
         drop(thread.join());
     }
 }
 
-fn run(mut timer: Timer, done: Arc<AtomicBool>) {
+/// The thread's waker when it parks in its sim; unused off a sim and without `cfg(snare)`.
+#[derive(Default)]
+struct SimWake {
+    #[cfg(all(snare, not(doctest)))]
+    unparker: std::sync::Mutex<Option<snare::sched::Unparker>>,
+}
+
+impl SimWake {
+    fn unpark(&self) {
+        #[cfg(all(snare, not(doctest)))]
+        if let Some(unparker) = self.unparker.lock().unwrap().as_ref() {
+            unparker.unpark();
+        }
+    }
+}
+
+/// Inside a sim the thread parks in the sim (`snare::sched::park`), which ends exactly when the
+/// sim's clock reaches the next delay, instead of in `thread::park_timeout`, a native wait the sim
+/// only sees time out by polling it in slices of real time.
+fn run(mut timer: Timer, done: Arc<AtomicBool>, sim_wake: Arc<SimWake>) {
+    #[cfg(all(snare, not(doctest)))]
+    if snare::sched::is_participant() {
+        let unparker = snare::sched::current_unparker();
+        let waker = unparker.waker();
+        *sim_wake.unparker.lock().unwrap() = Some(unparker);
+        let mut cx = Context::from_waker(&waker);
+        while !done.load(Ordering::SeqCst) {
+            let _ = Pin::new(&mut timer).poll(&mut cx);
+            timer.advance();
+            match timer.next_event() {
+                Some(when) if Instant::now() < when => {
+                    snare::sched::park(Some(when));
+                }
+                Some(_) => {}
+                None => {
+                    snare::sched::park(None);
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(all(snare, not(doctest))))]
+    let _ = &sim_wake;
     let waker = current_thread_waker();
     let mut cx = Context::from_waker(&waker);
 
