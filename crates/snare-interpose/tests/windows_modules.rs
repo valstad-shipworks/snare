@@ -51,19 +51,19 @@ impl Layer for Frozen {
 fn a_later_loaded_module_is_patched_and_redirected() {
     let domain = Domain::new([Arc::new(Frozen(Duration::from_secs(1234))) as Arc<dyn Layer>]);
 
-    // Beside the deps/ this test runs from: target/<triple>/debug/interpose_probe.dll.
+    // target/<triple>/debug/interpose_probe.dll, above the deps/ or build/ dir this test runs from.
     let exe = std::env::current_exe().unwrap();
     let path = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("interpose_probe.dll");
-    assert!(
-        path.exists(),
-        "run cargo build -p interpose-probe for the same target and profile first: {}",
-        path.display()
-    );
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("interpose_probe.dll"))
+        .find(|dll| dll.exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "run cargo build -p interpose-probe for the same target and profile first (looked above {})",
+                exe.display()
+            )
+        });
 
     let wide: Vec<u16> = path
         .as_os_str()
