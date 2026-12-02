@@ -4653,14 +4653,11 @@ impl Fs for SimHost {
     /// Whether `fd` is one of the host's open files or directory streams.
     fn owns(&self, fd: c_int) -> bool {
         let state = self.state.lock().unwrap();
-        if state.open.contains_key(&fd) {
-            return true;
-        }
         #[cfg(target_os = "linux")]
         if state.dirs.contains_key(&fd) {
             return true;
         }
-        false
+        state.open.contains_key(&fd)
     }
 
     /// Opens a host file. `/dev/cpu_dma_latency` opens writable and starts the PM QoS request at

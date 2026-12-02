@@ -5356,16 +5356,13 @@ pub(crate) fn det_released_shared(addr: usize) {
 #[cfg(any(unix, windows))]
 pub(crate) fn det_held_inside(addr: usize) -> bool {
     with_det(|sched| {
-        if sched.held_inside(addr) {
-            return true;
-        }
         #[cfg(target_os = "macos")]
         if let Some(domain) = here()
             && domain.accounting.native_mutex_lineage(addr).is_some()
         {
             return true;
         }
-        false
+        sched.held_inside(addr)
     })
     .unwrap_or(false)
 }
