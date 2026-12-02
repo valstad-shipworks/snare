@@ -801,16 +801,16 @@ struct Parker {
     signals: Mutex<u64>,
     signalled: Condvar,
     generation: AtomicU64,
-    /// Whether the waiter is asleep on `signalled`, read and written under `signals`: a signal to
-    /// a waiter still re-checking needs no notify, which costs a system call each time.
-    sleeping: std::sync::atomic::AtomicBool,
+    /// How many waiters are asleep on `signalled`, read and written under `signals`: with none
+    /// asleep a signal needs no notify, which costs a system call each time.
+    sleeping: AtomicUsize,
 }
 
 impl Parker {
     fn signal(&self) {
         let mut signals = self.signals.lock().unwrap_or_else(|e| e.into_inner());
         *signals += 1;
-        if self.sleeping.load(Ordering::Relaxed) {
+        if self.sleeping.load(Ordering::Relaxed) > 0 {
             drop(signals);
             self.signalled.notify_one();
         }
@@ -827,12 +827,12 @@ impl Parker {
         if *signals != seen {
             return (true, false);
         }
-        self.sleeping.store(true, Ordering::Relaxed);
+        self.sleeping.fetch_add(1, Ordering::Relaxed);
         let (signals, result) = self
             .signalled
             .wait_timeout(signals, timeout)
             .unwrap_or_else(|e| e.into_inner());
-        self.sleeping.store(false, Ordering::Relaxed);
+        self.sleeping.fetch_sub(1, Ordering::Relaxed);
         (*signals != seen, result.timed_out())
     }
 }
